@@ -1,6 +1,16 @@
 const GITHUB_API_BASE = 'https://api.github.com';
 const OWNER_REPO_REGEX = /^[a-zA-Z0-9._-]+$/;
 const GIT_REF_REGEX = /^[a-zA-Z0-9._/-]+$/;
+const CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+
+interface CacheEntry {
+  expiresAt: number;
+  data: unknown;
+  nextUrl: string | null;
+}
+
+const responseCache = new Map<string, CacheEntry>();
+const inFlightRequests = new Map<string, Promise<{ data: unknown; nextUrl: string | null }>>();
 
 export interface GitHubRepoDetails {
   repoFullName: string;
@@ -72,8 +82,17 @@ export class GitHubApiError extends Error {
   }
 }
 
+function resolveGitHubToken(tokenOverride?: string | null): string | undefined {
+  return (
+    tokenOverride?.trim() ||
+    process.env.GITHUB_PUBLIC_READ_TOKEN?.trim() ||
+    process.env.GITHUB_TOKEN?.trim() ||
+    undefined
+  );
+}
+
 function buildHeaders(tokenOverride?: string | null): Record<string, string> {
-  const token = tokenOverride?.trim() || process.env.GITHUB_TOKEN?.trim();
+  const token = resolveGitHubToken(tokenOverride);
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -129,82 +148,119 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 async function requestGitHubRaw(
   endpointOrUrl: string,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<{ data: unknown; nextUrl: string | null }> {
   const url = endpointOrUrl.startsWith('http')
     ? endpointOrUrl
     : `${GITHUB_API_BASE}${endpointOrUrl}`;
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'GET',
-      headers: buildHeaders(tokenOverride),
-    });
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : 'Network failure';
-    throw new GitHubApiError({
-      message: `Unable to reach GitHub API at ${endpointOrUrl}: ${reason}`,
-      status: 503,
-      endpoint: endpointOrUrl,
-    });
-  }
+  const token = resolveGitHubToken(tokenOverride);
+  const tokenTag = token ? token.slice(-6) : 'anon';
+  const cacheKey = `${tokenTag}:${url}`;
 
-  const rawText = await response.text();
-  let parsedBody: unknown = null;
+  if (!forceRefresh) {
+    const cached = responseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { data: cached.data, nextUrl: cached.nextUrl };
+    }
 
-  if (rawText) {
-    try {
-      parsedBody = JSON.parse(rawText);
-    } catch {
-      parsedBody = rawText;
+    const existingFlight = inFlightRequests.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
     }
   }
 
-  if (!response.ok) {
-    const remaining = response.headers.get('x-ratelimit-remaining');
-    const apiMessage =
-      isRecord(parsedBody) && typeof parsedBody.message === 'string'
-        ? parsedBody.message
-        : response.statusText || 'Unknown GitHub API error';
+  const runRequest = async (): Promise<{ data: unknown; nextUrl: string | null }> => {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        headers: buildHeaders(tokenOverride),
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Network failure';
+      throw new GitHubApiError({
+        message: `Unable to reach GitHub API at ${endpointOrUrl}: ${reason}`,
+        status: 503,
+        endpoint: endpointOrUrl,
+      });
+    }
 
-    const isRateLimited =
-      response.status === 429 ||
-      (response.status === 403 &&
-        (remaining === '0' || /rate limit|secondary rate limit/i.test(apiMessage)));
+    const rawText = await response.text();
+    let parsedBody: unknown = null;
 
-    const retryAfterSeconds = isRateLimited ? parseRateLimitRetrySeconds(response.headers) : null;
-    const retryHint =
-      retryAfterSeconds !== null ? ` (retry after ~${retryAfterSeconds}s)` : '';
+    if (rawText) {
+      try {
+        parsedBody = JSON.parse(rawText);
+      } catch {
+        parsedBody = rawText;
+      }
+    }
 
-    throw new GitHubApiError({
-      message: isRateLimited
-        ? `GitHub API rate limit exceeded${retryHint}: ${apiMessage}`
-        : `GitHub API error (${response.status}) at ${endpointOrUrl}: ${apiMessage}`,
-      status: isRateLimited ? 429 : response.status,
-      endpoint: endpointOrUrl,
-      isRateLimited,
-      retryAfterSeconds,
+    if (!response.ok) {
+      const remaining = response.headers.get('x-ratelimit-remaining');
+      const apiMessage =
+        isRecord(parsedBody) && typeof parsedBody.message === 'string'
+          ? parsedBody.message
+          : response.statusText || 'Unknown GitHub API error';
+
+      const isRateLimited =
+        response.status === 429 ||
+        (response.status === 403 &&
+          (remaining === '0' || /rate limit|secondary rate limit/i.test(apiMessage)));
+
+      const retryAfterSeconds = isRateLimited
+        ? parseRateLimitRetrySeconds(response.headers)
+        : null;
+      const retryHint =
+        retryAfterSeconds !== null ? ` (retry after ~${retryAfterSeconds}s)` : '';
+
+      throw new GitHubApiError({
+        message: isRateLimited
+          ? `GitHub API rate limit exceeded${retryHint}: ${apiMessage}`
+          : `GitHub API error (${response.status}) at ${endpointOrUrl}: ${apiMessage}`,
+        status: isRateLimited ? 429 : response.status,
+        endpoint: endpointOrUrl,
+        isRateLimited,
+        retryAfterSeconds,
+      });
+    }
+
+    const result = {
+      data: parsedBody,
+      nextUrl: parseNextLink(response.headers.get('link')),
+    };
+
+    responseCache.set(cacheKey, {
+      expiresAt: Date.now() + CACHE_TTL_MS,
+      data: result.data,
+      nextUrl: result.nextUrl,
     });
-  }
 
-  return {
-    data: parsedBody,
-    nextUrl: parseNextLink(response.headers.get('link')),
+    return result;
   };
+
+  const promise = runRequest().finally(() => {
+    inFlightRequests.delete(cacheKey);
+  });
+
+  inFlightRequests.set(cacheKey, promise);
+  return promise;
 }
 
 async function fetchAllPages(
   initialEndpoint: string,
   maxPages = 5,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<unknown[]> {
   const results: unknown[] = [];
   let nextUrl: string | null = initialEndpoint;
   let pageCount = 0;
 
   while (nextUrl && pageCount < maxPages) {
-    const page = await requestGitHubRaw(nextUrl, tokenOverride);
+    const page = await requestGitHubRaw(nextUrl, tokenOverride, forceRefresh);
     if (!Array.isArray(page.data)) {
       throw new GitHubApiError({
         message: `Unexpected GitHub API response shape at ${nextUrl}: expected an array`,
@@ -314,11 +370,12 @@ function parseIssueRecord(item: Record<string, unknown>): GitHubIssueSummary | n
 
 export async function fetchRepositoryInfo(
   repoFullName: string,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<GitHubRepoDetails> {
   const { owner, repo } = splitRepoFullName(repoFullName);
   const endpoint = `/repos/${owner}/${repo}`;
-  const { data } = await requestGitHubRaw(endpoint, tokenOverride);
+  const { data } = await requestGitHubRaw(endpoint, tokenOverride, forceRefresh);
 
   if (
     !isRecord(data) ||
@@ -347,13 +404,15 @@ export async function fetchRepositoryIssues(
   repoFullName: string,
   state: 'open' | 'closed' | 'all' = 'open',
   maxPages = 5,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<GitHubIssueSummary[]> {
   const { owner, repo } = splitRepoFullName(repoFullName);
   const rawItems = await fetchAllPages(
     `/repos/${owner}/${repo}/issues?state=${state}&per_page=100`,
     maxPages,
-    tokenOverride
+    tokenOverride,
+    forceRefresh
   );
 
   const issues: GitHubIssueSummary[] = [];
@@ -375,12 +434,13 @@ export async function fetchRepositoryIssues(
 export async function fetchIssueByNumber(
   repoFullName: string,
   issueNumber: number,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<GitHubIssueSummary> {
   const { owner, repo } = splitRepoFullName(repoFullName);
   const validIssueNumber = assertValidPositiveInt(issueNumber, 'issue number');
   const endpoint = `/repos/${owner}/${repo}/issues/${validIssueNumber}`;
-  const { data } = await requestGitHubRaw(endpoint, tokenOverride);
+  const { data } = await requestGitHubRaw(endpoint, tokenOverride, forceRefresh);
 
   if (!isRecord(data)) {
     throw new GitHubApiError({
@@ -454,15 +514,16 @@ function computePullRequestReviewStatus(
 export async function fetchPullRequestDetails(
   repoFullName: string,
   prNumber: number,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<GitHubPullRequestSummary> {
   const { owner, repo } = splitRepoFullName(repoFullName);
   const validPrNumber = assertValidPositiveInt(prNumber, 'pull request number');
   const prEndpoint = `/repos/${owner}/${repo}/pulls/${validPrNumber}`;
 
   const [prResponse, rawReviews] = await Promise.all([
-    requestGitHubRaw(prEndpoint, tokenOverride),
-    fetchAllPages(`${prEndpoint}/reviews?per_page=100`, 3, tokenOverride),
+    requestGitHubRaw(prEndpoint, tokenOverride, forceRefresh),
+    fetchAllPages(`${prEndpoint}/reviews?per_page=100`, 3, tokenOverride, forceRefresh),
   ]);
 
   const pr = prResponse.data;
@@ -504,7 +565,8 @@ export async function fetchRepositoryCommits(
   repoFullName: string,
   shaOrBranch?: string,
   maxPages = 2,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<GitHubCommitSummary[]> {
   const { owner, repo } = splitRepoFullName(repoFullName);
   const validRef =
@@ -519,7 +581,8 @@ export async function fetchRepositoryCommits(
   const rawCommits = await fetchAllPages(
     `/repos/${owner}/${repo}/commits${query}`,
     maxPages,
-    tokenOverride
+    tokenOverride,
+    forceRefresh
   );
   const commits: GitHubCommitSummary[] = [];
 
@@ -553,7 +616,8 @@ export async function fetchRepositoryCommits(
 export async function fetchLatestWorkflowRun(
   repoFullName: string,
   branch?: string,
-  tokenOverride?: string | null
+  tokenOverride?: string | null,
+  forceRefresh = false
 ): Promise<GitHubWorkflowRunSummary | null> {
   const { owner, repo } = splitRepoFullName(repoFullName);
   const validBranch =
@@ -564,7 +628,7 @@ export async function fetchLatestWorkflowRun(
     : '?per_page=1';
 
   const endpoint = `/repos/${owner}/${repo}/actions/runs${query}`;
-  const { data } = await requestGitHubRaw(endpoint, tokenOverride);
+  const { data } = await requestGitHubRaw(endpoint, tokenOverride, forceRefresh);
 
   if (!isRecord(data) || !Array.isArray(data.workflow_runs)) {
     throw new GitHubApiError({

@@ -256,11 +256,13 @@ export async function getBoardIssues(req: AuthenticatedRequest, res: Response): 
     const { owner, repo } = splitRepoFullName(rawRepo);
     const repoFullName = `${owner}/${repo}`;
 
+    const forceRefresh = req.query.refresh === 'true';
     const issues = await fetchRepositoryIssues(
       repoFullName,
       stateParam,
       5,
-      decryptToken(board.github?.githubToken)
+      decryptToken(board.github?.githubToken),
+      forceRefresh
     );
     res.status(200).json({ repoFullName, count: issues.length, issues });
   } catch (error) {
