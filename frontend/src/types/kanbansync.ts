@@ -1,5 +1,7 @@
 export type GitHubItemState = 'open' | 'closed' | 'merged';
 
+export type GitHubReviewStatus = 'pending' | 'approved' | 'changes_requested';
+
 export type WorkflowRunStatus = 'queued' | 'in_progress' | 'completed';
 
 export type WorkflowRunConclusion =
@@ -9,11 +11,14 @@ export type WorkflowRunConclusion =
   | 'skipped'
   | 'action_required';
 
-export type BoardMemberRole = 'owner' | 'admin' | 'member';
+export type EffectiveBoardRole = 'owner' | 'editor' | 'viewer';
+
+export type BoardMemberRole = EffectiveBoardRole | 'admin' | 'member';
 
 export interface IAuthUser {
   _id?: string;
   id?: string;
+  username?: string;
   name?: string;
   email: string;
 }
@@ -25,9 +30,17 @@ export interface IAuthResponse {
   message?: string;
 }
 
+export interface IBoardMemberUser {
+  id?: string;
+  _id?: string;
+  username: string;
+  email: string;
+}
+
 export interface IBoardMember {
   userId: string;
   role: BoardMemberRole | string;
+  user?: IBoardMemberUser | null;
 }
 
 export interface ISanitizedBoardGitHub {
@@ -44,6 +57,7 @@ export interface ISanitizedBoardGitHub {
 export interface IBoard {
   _id: string;
   title: string;
+  description?: string;
   ownerId: string;
   members: IBoardMember[];
   github?: ISanitizedBoardGitHub | null;
@@ -56,6 +70,7 @@ export interface IList {
   boardId: string;
   title: string;
   position: number;
+  wipLimit?: number | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -73,7 +88,7 @@ export interface ICardGitHubPullRequest {
   state: GitHubItemState | null;
   author: string | null;
   url: string | null;
-  reviewStatus: string | null;
+  reviewStatus: GitHubReviewStatus | string | null;
 }
 
 export interface ICardGitHubCommit {
@@ -109,6 +124,7 @@ export interface ICard {
   position: number;
   isBlocked: boolean;
   blockedByCardIds?: string[];
+  blockReason?: string;
   startedAt?: string | Date | null;
   completedAt?: string | Date | null;
   dueDate?: string | Date | null;
@@ -127,14 +143,48 @@ export interface ICard {
   updatedAt?: string;
 }
 
+export interface UpdateBoardPayload {
+  title?: string;
+  description?: string;
+}
+
+export interface AddBoardMemberPayload {
+  identifier: string;
+  role: EffectiveBoardRole;
+}
+
+export interface UpdateBoardMemberRolePayload {
+  role: EffectiveBoardRole;
+}
+
+export interface UpdateListPayload {
+  title?: string;
+  wipLimit?: number | null;
+}
+
 export interface UpdateCardPayload {
   title?: string;
   description?: string;
   listId?: string;
   position?: number;
   isBlocked?: boolean;
+  blockReason?: string;
   blockedByCardIds?: string[];
   dueDate?: string | Date | null;
+}
+
+export interface MoveCardPayload {
+  targetListId?: string;
+  position?: number;
+  prevCardId?: string | null;
+  nextCardId?: string | null;
+}
+
+export interface MoveCardResult {
+  card: ICard;
+  wipWarning?: boolean;
+  blockedWarning?: boolean;
+  unblockedCardIds?: string[];
 }
 
 export interface IGitHubIssueSummary {
@@ -143,6 +193,8 @@ export interface IGitHubIssueSummary {
   state: 'open' | 'closed';
   url: string;
   html_url?: string;
+  labels?: string[];
+  author?: string | null;
 }
 
 export interface CardGitHubUpdatedPayload {

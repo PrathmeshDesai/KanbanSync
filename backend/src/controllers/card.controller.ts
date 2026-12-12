@@ -3,6 +3,12 @@ import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { Card } from '../models/Card.js';
 import { List } from '../models/List.js';
 import { Board } from '../models/Board.js';
+import {
+  emitCardCreated,
+  emitCardDeleted,
+  emitCardMoved,
+  emitCardUpdated,
+} from '../socket.js';
 import mongoose from 'mongoose';
 
 const REPO_FULL_NAME_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -182,6 +188,8 @@ export async function createCard(req: AuthenticatedRequest, res: Response) {
       title: rawTitle.trim(),
       position: nextPosition,
     });
+
+    emitCardCreated(list.boardId.toString(), card);
 
     return res.status(201).json({
       card,
@@ -678,6 +686,7 @@ export async function updateCard(req: AuthenticatedRequest, res: Response) {
     }
 
     await card.save();
+    emitCardUpdated(card.boardId.toString(), card);
 
     return res.status(200).json({
       card,
@@ -890,6 +899,10 @@ export async function moveCard(req: AuthenticatedRequest, res: Response) {
               : [];
 
           const updatedMoved = await Card.findById(card._id);
+          emitCardMoved(card.boardId.toString(), {
+            card: updatedMoved,
+            unblockedCardIds,
+          });
           return res.status(200).json({
             card: updatedMoved,
             wipWarning,
@@ -928,6 +941,11 @@ export async function moveCard(req: AuthenticatedRequest, res: Response) {
       isCrossListMove && isDoneColumn
         ? await syncDependentCardsAfterCompletion(card.boardId, card._id)
         : [];
+
+    emitCardMoved(card.boardId.toString(), {
+      card,
+      unblockedCardIds,
+    });
 
     return res.status(200).json({
       card,
@@ -998,6 +1016,9 @@ export async function deleteCard(req: AuthenticatedRequest, res: Response) {
     );
 
     await Card.findByIdAndDelete(card._id);
+    emitCardDeleted(card.boardId.toString(), {
+      cardId: card._id.toString(),
+    });
 
     return res.status(200).json({
       message: 'Card deleted successfully',

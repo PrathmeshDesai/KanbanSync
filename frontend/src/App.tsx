@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { authApi } from './api/auth.api';
-import { tokenStorage } from './api/client';
+import { tokenStorage, UNAUTHORIZED_EVENT } from './api/client';
 import { BoardDetailPage } from './pages/BoardDetailPage';
 import { BoardsPage } from './pages/BoardsPage';
 import { LoginPage } from './pages/LoginPage';
@@ -26,8 +26,6 @@ export function App() {
   useEffect(() => {
     const existingToken = tokenStorage.get();
     if (!existingToken) {
-      setIsCheckingSession(false);
-      setIsAuthenticated(false);
       return;
     }
 
@@ -64,8 +62,17 @@ export function App() {
         setIsAuthenticated(false);
       }
     };
+    const handleUnauthorized = () => {
+      setSelectedBoardId(null);
+      setAuthScreen('login');
+      setIsAuthenticated(false);
+    };
     window.addEventListener('storage', handleStorageChange);
-    return () => window.removeEventListener('storage', handleStorageChange);
+    window.addEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => {
+      window.removeEventListener('storage', handleStorageChange);
+      window.removeEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    };
   }, []);
 
   function handleAuthSuccess() {
@@ -75,7 +82,7 @@ export function App() {
 
   if (isCheckingSession) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+      <div className="flex min-h-dvh items-center justify-center bg-background px-4 text-sm text-muted-foreground">
         Loading workspace…
       </div>
     );
@@ -102,6 +109,7 @@ export function App() {
   if (selectedBoardId) {
     return (
       <BoardDetailPage
+        key={selectedBoardId}
         boardId={selectedBoardId}
         onBackToBoards={() => setSelectedBoardId(null)}
       />

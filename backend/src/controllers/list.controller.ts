@@ -2,6 +2,13 @@ import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { List } from '../models/List.js';
 import { Board } from '../models/Board.js';
+import { Card } from '../models/Card.js';
+import {
+  emitListCreated,
+  emitListDeleted,
+  emitListMoved,
+  emitListUpdated,
+} from '../socket.js';
 import mongoose from 'mongoose';
 
 function parseWipLimit(rawWipLimit: unknown): { ok: true; value: number | null } | { ok: false; error: string } {
@@ -70,6 +77,8 @@ export async function createList(req: AuthenticatedRequest, res: Response) {
       position: nextPosition,
       wipLimit,
     });
+
+    emitListCreated(boardId.toString(), list);
 
     return res.status(201).json({ list });
   } catch (error) {
@@ -200,6 +209,7 @@ export async function updateList(req: AuthenticatedRequest, res: Response) {
     }
 
     await list.save();
+    emitListUpdated(list.boardId.toString(), list);
     return res.status(200).json({
       list,
     });
@@ -325,6 +335,8 @@ export async function moveList(req: AuthenticatedRequest, res: Response) {
           );
 
           const updatedMoved = await List.findById(list._id);
+          const refreshedLists = await List.find({ boardId: list.boardId }).sort({ position: 1 });
+          emitListMoved(list.boardId.toString(), { lists: refreshedLists });
           return res.status(200).json({ list: updatedMoved });
         }
 
@@ -346,6 +358,7 @@ export async function moveList(req: AuthenticatedRequest, res: Response) {
 
     list.position = newPosition;
     await list.save();
+    emitListMoved(list.boardId.toString(), { list });
 
     return res.status(200).json({ list });
   } catch (error) {
@@ -395,7 +408,28 @@ export async function deleteList(req: AuthenticatedRequest, res: Response) {
       });
     }
 
+    const cardsInList = await Card.find({ listId: list._id }).select('_id').lean();
+    const cardIdsInList = cardsInList.map((c) => c._id);
+
+    if (cardIdsInList.length > 0) {
+      await Card.updateMany(
+        { boardId: list.boardId, blockedByCardIds: { $in: cardIdsInList } },
+        { $pull: { blockedByCardIds: { $in: cardIdsInList } } }
+      );
+      await Card.updateMany(
+        {
+          boardId: list.boardId,
+          isBlocked: true,
+          blockedByCardIds: { $size: 0 },
+          $or: [{ blockReason: { $exists: false } }, { blockReason: '' }],
+        },
+        { $set: { isBlocked: false } }
+      );
+    }
+
+    await Card.deleteMany({ listId: list._id });
     await list.deleteOne();
+    emitListDeleted(list.boardId.toString(), list._id.toString());
 
     return res.status(200).json({
       message: 'List deleted successfully',

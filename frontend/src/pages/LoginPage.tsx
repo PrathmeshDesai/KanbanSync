@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { AxiosError } from 'axios';
 import { authApi } from '../api/auth.api';
-import { AuthView, type AuthFormValues } from '../components/views/AuthView.js';
+import { getApiErrorMessage } from '../api/client';
+import { AuthView, type AuthFormValues } from '../components/views/AuthView';
 
 export interface LoginPageProps {
   onSuccess?: () => void;
@@ -22,10 +22,7 @@ export function LoginPage({ onSuccess, onNavigateSignup }: LoginPageProps) {
       });
       onSuccess?.();
     } catch (err) {
-      const axiosErr = err as AxiosError<{ message?: string }>;
-      setErrorMessage(
-        axiosErr.response?.data?.message ?? 'Invalid email or password. Please try again.'
-      );
+      setErrorMessage(getApiErrorMessage(err, 'Invalid email or password. Please try again.'));
     } finally {
       setIsSubmitting(false);
     }

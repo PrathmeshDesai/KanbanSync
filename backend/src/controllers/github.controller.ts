@@ -2,9 +2,10 @@ import crypto from 'crypto';
 import { Request, Response } from 'express';
 import mongoose, { Schema, Types, model, models } from 'mongoose';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
-import { Board, IBoard } from '../models/Board.js';
+import { Board, BoardRole, IBoard } from '../models/Board.js';
 import { Card } from '../models/Card.js';
 import { List } from '../models/List.js';
+import { formatBoardWithMembers } from './board.controller.js';
 import {
   GitHubApiError,
   assertValidGitRef,
@@ -17,10 +18,14 @@ import {
   fetchRepositoryIssues,
   splitRepoFullName,
 } from '../services/github.service.js';
-import { emitBoardCardUpdate } from '../socket.js';
+import {
+  emitBoardCardUpdate,
+  emitBoardUpdated,
+  emitCardCreated,
+  emitCardUpdated,
+} from '../socket.js';
 
 type WebhookRequest = Request & { rawBody?: Buffer };
-type BoardRole = 'owner' | 'admin' | 'member';
 
 // Lightweight idempotency store for GitHub webhook X-GitHub-Delivery IDs (auto-expires after 7 days)
 interface IWebhookDelivery {
@@ -96,21 +101,6 @@ function decryptToken(storedToken: string | null | undefined): string | null {
   }
 }
 
-function sanitizeBoardForResponse(board: IBoard) {
-  const plain = board.toObject();
-  if (plain.github) {
-    const { githubToken, ...safeGithub } = plain.github;
-    return {
-      ...plain,
-      github: {
-        ...safeGithub,
-        hasToken: Boolean(githubToken),
-      },
-    };
-  }
-  return plain;
-}
-
 function handleControllerError(
   res: Response,
   error: unknown,
@@ -133,18 +123,22 @@ function handleControllerError(
   res.status(500).json({ error: fallbackMessage });
 }
 
+type BoardAccessResult =
+  | { ok: true; board: IBoard; role: BoardRole }
+  | { ok: false; status: 403 | 404; error: string };
+
 async function resolveBoardAccess(
   boardId: string,
   userId: string | undefined,
-  allowedRoles: BoardRole[] = ['owner', 'admin', 'member']
-): Promise<{ board: IBoard; role: BoardRole } | null> {
+  allowedRoles: BoardRole[] = ['owner', 'editor', 'viewer']
+): Promise<BoardAccessResult> {
   if (!userId || !Types.ObjectId.isValid(boardId)) {
-    return null;
+    return { ok: false, status: 403, error: 'Access denied to this board' };
   }
 
   const board = await Board.findById(boardId);
   if (!board) {
-    return null;
+    return { ok: false, status: 404, error: 'Board not found' };
   }
 
   let role: BoardRole | null = null;
@@ -153,17 +147,20 @@ async function resolveBoardAccess(
     role = 'owner';
   } else {
     const member = board.members.find((m) => m.userId.toString() === userId);
-    if (member) {
-      const memberRole: string = member.role;
-      role = memberRole === 'admin' ? 'admin' : 'member';
+    if (member && (member.role === 'owner' || member.role === 'editor' || member.role === 'viewer')) {
+      role = member.role;
     }
   }
 
-  if (!role || !allowedRoles.includes(role)) {
-    return null;
+  if (!role) {
+    return { ok: false, status: 403, error: 'You do not have access to this board' };
   }
 
-  return { board, role };
+  if (!allowedRoles.includes(role)) {
+    return { ok: false, status: 403, error: 'You do not have permission to perform this action' };
+  }
+
+  return { ok: true, board, role };
 }
 
 export async function connectBoardRepo(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -174,9 +171,9 @@ export async function connectBoardRepo(req: AuthenticatedRequest, res: Response)
       return;
     }
 
-    const access = await resolveBoardAccess(boardId, req.userId, ['owner', 'admin']);
-    if (!access) {
-      res.status(403).json({ error: 'Board not found or owner/admin permissions required' });
+    const access = await resolveBoardAccess(boardId, req.userId, ['owner']);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
       return;
     }
 
@@ -213,9 +210,12 @@ export async function connectBoardRepo(req: AuthenticatedRequest, res: Response)
     };
 
     await board.save();
+    const formattedBoard = await formatBoardWithMembers(board);
+    emitBoardUpdated(board._id.toString(), formattedBoard);
+
     res.status(200).json({
       message: 'Repository connected to board',
-      board: sanitizeBoardForResponse(board),
+      board: formattedBoard,
     });
   } catch (error) {
     handleControllerError(res, error, 'connectBoardRepo', 'Failed to connect repository');
@@ -230,9 +230,9 @@ export async function getBoardIssues(req: AuthenticatedRequest, res: Response): 
       return;
     }
 
-    const access = await resolveBoardAccess(boardId, req.userId, ['owner', 'admin', 'member']);
-    if (!access) {
-      res.status(404).json({ error: 'Board not found or access denied' });
+    const access = await resolveBoardAccess(boardId, req.userId, ['owner', 'editor', 'viewer']);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
       return;
     }
 
@@ -276,9 +276,9 @@ export async function importIssueToCard(req: AuthenticatedRequest, res: Response
       return;
     }
 
-    const access = await resolveBoardAccess(boardId, req.userId, ['owner', 'admin', 'member']);
-    if (!access) {
-      res.status(404).json({ error: 'Board not found or access denied' });
+    const access = await resolveBoardAccess(boardId, req.userId, ['owner', 'editor']);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
       return;
     }
 
@@ -387,6 +387,7 @@ export async function importIssueToCard(req: AuthenticatedRequest, res: Response
       },
     });
 
+    emitCardCreated(board._id.toString(), card);
     res.status(201).json({ message: 'GitHub issue imported as card', card });
   } catch (error) {
     handleControllerError(res, error, 'importIssueToCard', 'Failed to import issue');
@@ -421,11 +422,10 @@ export async function syncCardPullRequest(req: AuthenticatedRequest, res: Respon
 
     const access = await resolveBoardAccess(card.boardId.toString(), req.userId, [
       'owner',
-      'admin',
-      'member',
+      'editor',
     ]);
-    if (!access) {
-      res.status(403).json({ error: 'Access denied to this board' });
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
       return;
     }
 
@@ -466,6 +466,7 @@ export async function syncCardPullRequest(req: AuthenticatedRequest, res: Respon
     };
 
     await card.save();
+    emitCardUpdated(card.boardId.toString(), card);
     res.status(200).json({ message: 'Pull request synced to card', card });
   } catch (error) {
     handleControllerError(res, error, 'syncCardPullRequest', 'Failed to sync pull request');
@@ -503,11 +504,10 @@ export async function syncCardCommits(req: AuthenticatedRequest, res: Response):
 
     const access = await resolveBoardAccess(card.boardId.toString(), req.userId, [
       'owner',
-      'admin',
-      'member',
+      'editor',
     ]);
-    if (!access) {
-      res.status(403).json({ error: 'Access denied to this board' });
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
       return;
     }
 
@@ -544,6 +544,7 @@ export async function syncCardCommits(req: AuthenticatedRequest, res: Response):
     }));
 
     await card.save();
+    emitCardUpdated(card.boardId.toString(), card);
     res.status(200).json({ message: 'Commits synced to card', count: commits.length, card });
   } catch (error) {
     handleControllerError(res, error, 'syncCardCommits', 'Failed to sync commits');
@@ -581,11 +582,10 @@ export async function syncCardWorkflow(req: AuthenticatedRequest, res: Response)
 
     const access = await resolveBoardAccess(card.boardId.toString(), req.userId, [
       'owner',
-      'admin',
-      'member',
+      'editor',
     ]);
-    if (!access) {
-      res.status(403).json({ error: 'Access denied to this board' });
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
       return;
     }
 
@@ -629,6 +629,7 @@ export async function syncCardWorkflow(req: AuthenticatedRequest, res: Response)
         };
 
     await card.save();
+    emitCardUpdated(card.boardId.toString(), card);
     res.status(200).json({
       message: 'Latest workflow run synced to card',
       workflow: card.github.workflow,

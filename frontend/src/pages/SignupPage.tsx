@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { AxiosError } from 'axios';
 import { authApi } from '../api/auth.api';
+import { getApiErrorMessage } from '../api/client';
 import { AuthView, type AuthFormValues } from '../components/views/AuthView';
 
 export interface SignupPageProps {
@@ -17,15 +17,14 @@ export function SignupPage({ onSuccess, onNavigateLogin }: SignupPageProps) {
     setIsSubmitting(true);
     try {
       await authApi.signup({
-        name: values.name?.trim(),
+        username: (values.username ?? '').trim(),
         email: values.email.trim(),
         password: values.password,
       });
       onSuccess?.();
     } catch (err) {
-      const axiosErr = err as AxiosError<{ message?: string }>;
       setErrorMessage(
-        axiosErr.response?.data?.message ?? 'Could not create account. Please check your details.'
+        getApiErrorMessage(err, 'Could not create account. Please check your details.')
       );
     } finally {
       setIsSubmitting(false);

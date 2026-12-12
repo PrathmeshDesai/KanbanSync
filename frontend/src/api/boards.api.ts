@@ -1,38 +1,37 @@
 import { apiClient } from './client';
 import type {
+  AddBoardMemberPayload,
   ConnectBoardRepoPayload,
   IBoard,
   ICard,
   IGitHubIssueSummary,
   IList,
   ImportIssuePayload,
+  MoveCardPayload,
+  MoveCardResult,
   SyncCommitsPayload,
   SyncPullRequestPayload,
   SyncWorkflowPayload,
+  UpdateBoardMemberRolePayload,
+  UpdateBoardPayload,
   UpdateCardPayload,
+  UpdateListPayload,
 } from '../types/kanbansync';
 
 export interface CreateBoardPayload {
   title: string;
+  description?: string;
 }
 
 export interface CreateListPayload {
   boardId: string;
   title: string;
-  position?: number;
+  wipLimit?: number | null;
 }
 
 export interface CreateCardPayload {
-  boardId?: string;
   listId: string;
   title: string;
-  description?: string;
-  position?: number;
-}
-
-export interface MoveCardPayload {
-  listId: string;
-  position: number;
 }
 
 export const boardsApi = {
@@ -46,23 +45,66 @@ export const boardsApi = {
     lists: IList[];
     cards: ICard[];
   }> {
-    const { data } = await apiClient.get<
-      {
-        board?: IBoard;
-        lists?: IList[];
-        cards?: ICard[];
-      } & Partial<IBoard>
-    >(`/boards/${boardId}`);
+    const [boardRes, listsRes, cardsRes] = await Promise.all([
+      apiClient.get<{ board?: IBoard; lists?: IList[]; cards?: ICard[] } & Partial<IBoard>>(
+        `/boards/${boardId}`
+      ),
+      apiClient.get<IList[] | { lists: IList[] }>(`/boards/${boardId}/lists`),
+      apiClient.get<ICard[] | { cards: ICard[] }>(`/boards/${boardId}/cards`),
+    ]);
+
+    const boardData = boardRes.data;
+    const listsData = listsRes.data;
+    const cardsData = cardsRes.data;
 
     return {
-      board: data.board ?? (data as IBoard),
-      lists: data.lists ?? [],
-      cards: data.cards ?? [],
+      board: boardData.board ?? (boardData as IBoard),
+      lists: Array.isArray(listsData) ? listsData : listsData.lists ?? boardData.lists ?? [],
+      cards: Array.isArray(cardsData) ? cardsData : cardsData.cards ?? boardData.cards ?? [],
     };
   },
 
   async createBoard(payload: CreateBoardPayload): Promise<IBoard> {
     const { data } = await apiClient.post<IBoard | { board: IBoard }>('/boards', payload);
+    return 'board' in data && data.board ? data.board : (data as IBoard);
+  },
+
+  async updateBoard(boardId: string, payload: UpdateBoardPayload): Promise<IBoard> {
+    const { data } = await apiClient.patch<IBoard | { board: IBoard }>(
+      `/boards/${boardId}`,
+      payload
+    );
+    return 'board' in data && data.board ? data.board : (data as IBoard);
+  },
+
+  async deleteBoard(boardId: string): Promise<void> {
+    await apiClient.delete(`/boards/${boardId}`);
+  },
+
+  async addBoardMember(boardId: string, payload: AddBoardMemberPayload): Promise<IBoard> {
+    const { data } = await apiClient.post<IBoard | { board: IBoard }>(
+      `/boards/${boardId}/members`,
+      payload
+    );
+    return 'board' in data && data.board ? data.board : (data as IBoard);
+  },
+
+  async updateBoardMemberRole(
+    boardId: string,
+    memberUserId: string,
+    payload: UpdateBoardMemberRolePayload
+  ): Promise<IBoard> {
+    const { data } = await apiClient.patch<IBoard | { board: IBoard }>(
+      `/boards/${boardId}/members/${memberUserId}`,
+      payload
+    );
+    return 'board' in data && data.board ? data.board : (data as IBoard);
+  },
+
+  async removeBoardMember(boardId: string, memberUserId: string): Promise<IBoard> {
+    const { data } = await apiClient.delete<IBoard | { board: IBoard }>(
+      `/boards/${boardId}/members/${memberUserId}`
+    );
     return 'board' in data && data.board ? data.board : (data as IBoard);
   },
 
@@ -74,25 +116,53 @@ export const boardsApi = {
     return 'list' in data && data.list ? data.list : (data as IList);
   },
 
-  async createCard({ listId, ...body }: CreateCardPayload): Promise<ICard> {
-    const { data } = await apiClient.post<ICard | { card: ICard }>(
-      `/lists/${listId}/cards`,
-      body
-    );
-    return 'card' in data && data.card ? data.card : (data as ICard);
+  async updateList(listId: string, payload: UpdateListPayload): Promise<IList> {
+    const { data } = await apiClient.patch<IList | { list: IList }>(`/lists/${listId}`, payload);
+    return 'list' in data && data.list ? data.list : (data as IList);
+  },
+
+  async deleteList(listId: string): Promise<void> {
+    await apiClient.delete(`/lists/${listId}`);
+  },
+
+  async createCard({ listId, ...body }: CreateCardPayload): Promise<{ card: ICard; wipWarning: boolean }> {
+    const { data } = await apiClient.post<
+      ICard | { card: ICard; wipWarning?: boolean }
+    >(`/lists/${listId}/cards`, body);
+    if ('card' in data && data.card) {
+      return { card: data.card, wipWarning: Boolean(data.wipWarning) };
+    }
+    return { card: data as ICard, wipWarning: false };
   },
 
   async updateCard(cardId: string, payload: UpdateCardPayload): Promise<ICard> {
-    const { data } = await apiClient.patch<ICard | { card: ICard }>(`/cards/${cardId}`, payload);
+    const patchBody: Omit<UpdateCardPayload, 'listId' | 'position'> = {};
+    if (payload.title !== undefined) patchBody.title = payload.title;
+    if (payload.description !== undefined) patchBody.description = payload.description;
+    if (payload.isBlocked !== undefined) patchBody.isBlocked = payload.isBlocked;
+    if (payload.blockReason !== undefined) patchBody.blockReason = payload.blockReason;
+    if (payload.blockedByCardIds !== undefined) {
+      patchBody.blockedByCardIds = payload.blockedByCardIds;
+    }
+    if (payload.dueDate !== undefined) patchBody.dueDate = payload.dueDate;
+
+    const { data } = await apiClient.patch<ICard | { card: ICard }>(`/cards/${cardId}`, patchBody);
     return 'card' in data && data.card ? data.card : (data as ICard);
   },
 
-  async moveCard(cardId: string, payload: MoveCardPayload): Promise<ICard> {
-    const { data } = await apiClient.patch<ICard | { card: ICard }>(
-      `/cards/${cardId}/move`,
-      payload
-    );
-    return 'card' in data && data.card ? data.card : (data as ICard);
+  async moveCard(cardId: string, payload: MoveCardPayload): Promise<MoveCardResult> {
+    const { data } = await apiClient.patch<
+      ICard | { card: ICard; wipWarning?: boolean; blockedWarning?: boolean; unblockedCardIds?: string[] }
+    >(`/cards/${cardId}/move`, payload);
+    if ('card' in data && data.card) {
+      return {
+        card: data.card,
+        wipWarning: data.wipWarning,
+        blockedWarning: data.blockedWarning,
+        unblockedCardIds: data.unblockedCardIds,
+      };
+    }
+    return { card: data as ICard };
   },
 
   async deleteCard(cardId: string): Promise<void> {
@@ -109,10 +179,13 @@ export const boardsApi = {
     return 'board' in data && data.board ? data.board : (data as IBoard);
   },
 
-  async listRepoIssues(boardId: string): Promise<IGitHubIssueSummary[]> {
+  async listRepoIssues(
+    boardId: string,
+    state: 'open' | 'closed' | 'all' = 'open'
+  ): Promise<IGitHubIssueSummary[]> {
     const { data } = await apiClient.get<
       IGitHubIssueSummary[] | { issues: IGitHubIssueSummary[] }
-    >(`/boards/${boardId}/github/issues`);
+    >(`/boards/${boardId}/github/issues`, { params: { state } });
     return Array.isArray(data) ? data : data.issues ?? [];
   },
 

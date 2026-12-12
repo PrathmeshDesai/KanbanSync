@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AxiosError } from 'axios';
 import { authApi } from '../api/auth.api';
 import { boardsApi } from '../api/boards.api';
+import { getApiErrorMessage } from '../api/client';
 import { BoardsView } from '../components/views/BoardsView';
 import type { IBoard } from '../types/kanbansync';
 
@@ -23,26 +23,48 @@ export function BoardsPage({ onSelectBoard, onLogout }: BoardsPageProps) {
       const items = await boardsApi.listBoards();
       setBoards(items);
     } catch (err) {
-      const axiosErr = err as AxiosError<{ message?: string }>;
-      setErrorMessage(axiosErr.response?.data?.message ?? 'Failed to load boards.');
+      setErrorMessage(getApiErrorMessage(err, 'Failed to load boards.'));
     } finally {
       setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadBoards();
-  }, [loadBoards]);
+    let isMounted = true;
+    boardsApi
+      .listBoards()
+      .then((items) => {
+        if (isMounted) {
+          setBoards(items);
+          setErrorMessage(null);
+        }
+      })
+      .catch((err) => {
+        if (isMounted) {
+          setErrorMessage(getApiErrorMessage(err, 'Failed to load boards.'));
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setIsLoading(false);
+        }
+      });
 
-  async function handleCreateBoard(title: string) {
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  async function handleCreateBoard(title: string): Promise<boolean> {
     setErrorMessage(null);
     setIsCreating(true);
     try {
       const created = await boardsApi.createBoard({ title });
       setBoards((prev) => [created, ...prev]);
+      return true;
     } catch (err) {
-      const axiosErr = err as AxiosError<{ message?: string }>;
-      setErrorMessage(axiosErr.response?.data?.message ?? 'Failed to create board.');
+      setErrorMessage(getApiErrorMessage(err, 'Failed to create board.'));
+      return false;
     } finally {
       setIsCreating(false);
     }
@@ -61,6 +83,7 @@ export function BoardsPage({ onSelectBoard, onLogout }: BoardsPageProps) {
       errorMessage={errorMessage}
       onSelectBoard={onSelectBoard}
       onCreateBoard={handleCreateBoard}
+      onRetry={loadBoards}
       onLogout={handleLogout}
     />
   );

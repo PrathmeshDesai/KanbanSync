@@ -7,7 +7,7 @@ export interface LoginCredentials {
 }
 
 export interface SignupPayload {
-  name?: string;
+  username: string;
   email: string;
   password: string;
 }

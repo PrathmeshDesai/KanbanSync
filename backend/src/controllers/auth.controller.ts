@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
+import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { User } from '../models/User.js';
 
 function createAuthToken(userId: string): string {
@@ -116,6 +117,38 @@ export async function login(req: Request, res: Response) {
     });
   } catch (error) {
     console.error('Login error:', error);
+    return res.status(500).json({
+      error: 'Internal server error',
+    });
+  }
+}
+
+export async function getMe(req: AuthenticatedRequest, res: Response) {
+  try {
+    if (!req.userId) {
+      return res.status(401).json({
+        error: 'Authentication token is missing or invalid',
+      });
+    }
+
+    const user = await User.findById(req.userId).select('_id username email').lean();
+    if (!user) {
+      return res.status(401).json({
+        error: 'User not found',
+      });
+    }
+
+    const id = user._id.toString();
+    return res.status(200).json({
+      user: {
+        id,
+        _id: id,
+        username: user.username,
+        email: user.email,
+      },
+    });
+  } catch (error) {
+    console.error('Get me error:', error);
     return res.status(500).json({
       error: 'Internal server error',
     });
